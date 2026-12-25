@@ -116,15 +116,19 @@ static bool initClickerBLE() {
         NimBLEDevice::getAdvertising()->stop();
     }
     bleMouseServer = NimBLEDevice::createServer();
-    bleMouseHid = new NimBLEHIDDevice(bleMouseServer);
-    bleMouseHid->setManufacturer("bruise");
-    bleMouseHid->setPnp(0x02, 0xe502, 0xa111, 0x0210);
-    bleMouseHid->setHidInfo(0x00, 0x01);
-    NimBLEDevice::setSecurityAuth(true, true, true);
-    bleMouseHid->setReportMap((uint8_t *)bleMouseReportMap, sizeof(bleMouseReportMap));
-    bleMouseReport = bleMouseHid->getInputReport(1);
-    bleMouseHid->startServices();
-    bleMouseHid->setBatteryLevel(100);
+    if (bleMouseHid == nullptr) {
+        // Create the HID device once and reuse it across sessions:
+        // repeated creation leaks services on the shared server.
+        bleMouseHid = new NimBLEHIDDevice(bleMouseServer);
+        bleMouseHid->setManufacturer("bruise");
+        bleMouseHid->setPnp(0x02, 0xe502, 0xa111, 0x0210);
+        bleMouseHid->setHidInfo(0x00, 0x01);
+        NimBLEDevice::setSecurityAuth(true, true, true);
+        bleMouseHid->setReportMap((uint8_t *)bleMouseReportMap, sizeof(bleMouseReportMap));
+        bleMouseReport = bleMouseHid->getInputReport(1);
+        bleMouseHid->startServices();
+        bleMouseHid->setBatteryLevel(100);
+    }
 
     NimBLEAdvertising *adv = bleMouseServer->getAdvertising();
     adv->setAppearance(HID_MOUSE);
@@ -155,25 +159,31 @@ static bool waitBleHostConnected() {
     tft.print("Waiting for host... [ESC] cancel");
 
     unsigned long start = millis();
+    bool sawConnection = false;
     while (millis() - start < 60000) {
         InputHandler();
         wakeUpScreen();
         if (check(EscPress)) return false;
-        if (bleMouseServer && bleMouseServer->getConnectedCount() > 0) return true;
+        if (bleMouseServer && bleMouseServer->getConnectedCount() > 0) {
+            sawConnection = true;
+            // Only click for a bonded, encrypted peer: a JustWorks
+            // connection from a stranger must not receive our clicks.
+            NimBLEConnInfo peer = bleMouseServer->getPeerInfo(0);
+            if (peer.isBonded() && peer.isEncrypted()) return true;
+        }
         delay(50);
     }
+    if (sawConnection) displayError("Pairing incomplete (not bonded)", true);
     return false;
 }
 
 /**
- * @brief Tears down BLE HID mouse (disconnects and deinitializes the stack)
+ * @brief Stops BLE advertising. The HID device/server are retained for
+ * reuse (no deinit: tearing the stack down from the menu task races the
+ * NimBLE host task and can panic on exit).
  */
 static void cleanupClickerBLE() {
     if (NimBLEDevice::getAdvertising()) NimBLEDevice::getAdvertising()->stop();
-    NimBLEDevice::deinit(true);
-    bleMouseReport = nullptr;
-    bleMouseHid = nullptr;
-    bleMouseServer = nullptr;
 }
 
 #else
